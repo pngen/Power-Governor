@@ -84,6 +84,10 @@ if(PG_BUILD_TESTS)
     target_link_libraries(powergovernor_tests PRIVATE PowerGovernor::cuda_backend)
   endif()
   target_include_directories(powergovernor_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  if(WIN32)
+    # The regression tests talk to run-coordinator processes over TCP.
+    target_link_libraries(powergovernor_tests PRIVATE ws2_32)
+  endif()
   add_test(NAME powergovernor_tests COMMAND powergovernor_tests)
 endif()
 

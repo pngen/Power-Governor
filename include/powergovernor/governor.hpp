@@ -313,9 +313,11 @@ class Governor {
     ObservationId id = ObservationId::allocate();
 
     if (sample.power) {
+      // record() validates the sample (finite, non-negative, in order) and throws before any
+      // device state changes, so a rejected sample leaves the device as it was.
+      ds.power_window.record(now, *sample.power);
       ds.latest = sample;
       ds.last_observed = now;
-      ds.power_window.record(now, *sample.power);
       ds.hardware_cap = sample.power_limit;
       // Assume device generation is advanced by the source; use the telemetry generation.
       if (sample.power_limit) { /* keep */ }
@@ -496,15 +498,22 @@ class Governor {
     return w.take();
   }
 
+  // Decode into fresh state; the live state is replaced only once the whole record has been
+  // accepted, so a rejected load leaves the governor exactly as it was.
   bool decode_state(const std::vector<std::uint8_t>& blob) {
+    try {
+      return decode_state_and_commit(blob);
+    } catch (const std::exception&) {
+      return false;  // a value the typed model rejects inside an otherwise well-formed record
+    }
+  }
+
+  bool decode_state_and_commit(const std::vector<std::uint8_t>& blob) {
     BinReader r(blob);
     std::uint64_t epoch, boot, node, polgen;
     std::string polname;
     if (!r.u64(epoch) || !r.u64(boot) || !r.u64(node) || !r.u64(polgen)) return false;
     if (!r.str(polname)) return false;
-    authority_.reset_epoch(CoordinatorEpoch::from_raw(epoch));
-    authority_.set_boot(WorkerBootId::from_raw(boot));
-    cfg_.node = NodeId::from_raw(node);
     PowerPolicy p = PowerPolicy::defaults();
     p.id = PolicyId::allocate();
     p.name = polname;
@@ -518,9 +527,8 @@ class Governor {
     if (b3) { double v; if (!r.f64(v)) return false; p.device_hard_cap = Watts(v); }
     bool b4; if (!r.bool_(b4)) return false;
     if (b4) { double v; if (!r.f64(v)) return false; p.soft_target = Watts(v); }
-    policy_ = p;
-    authority_.set_policy(policy_.generation);
 
+    BudgetManager budgets;
     std::uint32_t nbudgets; if (!r.u32(nbudgets)) return false;
     if (nbudgets > 100000) return false;
     for (std::uint32_t i = 0; i < nbudgets; ++i) {
@@ -539,11 +547,13 @@ class Governor {
       b.min_reserve = Watts(reserve); b.burst_allowance = Watts(burst);
       b.burst_window = Duration::nanoseconds(bw); b.recovery = Duration::nanoseconds(rec);
       b.priority = pri; b.authoritative = auth;
-      if (!budgets_.install(b)) return false;   // duplicate ID / generation rollback -> reject
+      if (!budgets.install(b)) return false;   // duplicate ID / generation rollback / cycle -> reject
     }
     // validate budget hierarchy: every parent must exist; no cycles.
-    if (!validate_budget_hierarchy()) return false;
+    if (!validate_budget_hierarchy(budgets)) return false;
 
+    ReservationManager reservations;
+    ReservationIndex index;
     std::uint32_t nres; if (!r.u32(nres)) return false;
     if (nres > 100000) return false;
     for (std::uint32_t i = 0; i < nres; ++i) {
@@ -580,41 +590,55 @@ class Governor {
       rr.state = static_cast<ReservationState>(state);
       rr.reserved_power = Watts(reserved);
       rr.energy_used = Joules(energy_used);
-      if (!reservations_.restore(rr)) return false;        // duplicate id rejection
-      res_index_.add(rr.id, rr.budget, rr.workload, rr.state);
-      // Rebuild budget accounting: a restored, non-released reservation re-claims capacity.
-      if ((rr.state == ReservationState::RESERVED || rr.state == ReservationState::ACTIVE ||
-           rr.state == ReservationState::ADMITTED) && rr.reserved_power.is_positive() &&
-          budgets_.has(rr.budget)) {
-        budgets_.reserve(rr.budget, rr.reserved_power, rr.id, rr.budget_generation);
+      if (!reservations.restore(rr)) return false;        // duplicate id rejection
+      index.add(rr.id, rr.budget, rr.workload, rr.state);
+      // Re-book exactly the capacity the reservation held at save time: its usage once active,
+      // its reservation while reserved/admitted or expired before release. A holding reservation
+      // whose budget chain does not exist is an impossible state.
+      const bool holds = rr.reserved_power.is_positive() &&
+          (rr.state == ReservationState::RESERVED || rr.state == ReservationState::ADMITTED ||
+           rr.state == ReservationState::ACTIVE || rr.state == ReservationState::EXPIRED);
+      if (holds && !budgets.restore_booking(rr.budget, rr.reserved_power, rr.state == ReservationState::ACTIVE)) {
+        return false;
       }
     }
 
+    std::unordered_map<WorkloadId, EnergyMeter> meters;
     std::uint32_t nwl; if (!r.u32(nwl)) return false;
     if (nwl > 100000) return false;
     for (std::uint32_t i = 0; i < nwl; ++i) {
       std::uint64_t wl; double en; if (!r.u64(wl) || !r.f64(en)) return false;
       if (en < 0.0 || !std::isfinite(en)) return false;
-      workload_meter_[WorkloadId::from_raw(wl)] = EnergyMeter();
-      workload_meter_[WorkloadId::from_raw(wl)].add(Joules(en), EnergyProvenance::DERIVED, clock_.now());
+      meters[WorkloadId::from_raw(wl)] = EnergyMeter();
+      meters[WorkloadId::from_raw(wl)].add(Joules(en), EnergyProvenance::DERIVED, clock_.now());
     }
     if (!r.at_end()) return false;  // trailing garbage in blob
+
+    authority_.reset_epoch(CoordinatorEpoch::from_raw(epoch));
+    authority_.set_boot(WorkerBootId::from_raw(boot));
+    cfg_.node = NodeId::from_raw(node);
+    policy_ = p;
+    authority_.set_policy(policy_.generation);
+    budgets_ = std::move(budgets);
+    reservations_ = std::move(reservations);
+    res_index_ = std::move(index);
+    workload_meter_ = std::move(meters);
     // Recovered telemetry is not current.
     invalidate_live_telemetry_locked();
     return true;
   }
 
-  bool validate_budget_hierarchy() const {
-    for (const auto& b : budgets_.snapshots()) {
-      if (b.parent && b.parent->is_valid() && !budgets_.has(*b.parent)) return false;
+  static bool validate_budget_hierarchy(const BudgetManager& budgets) {
+    for (const auto& b : budgets.snapshots()) {
+      if (b.parent && b.parent->is_valid() && !budgets.has(*b.parent)) return false;
     }
     // cycle detection
-    for (const auto& b : budgets_.snapshots()) {
+    for (const auto& b : budgets.snapshots()) {
       std::optional<BudgetId> cur = b.parent;
       std::size_t guard = 0;
       while (cur && cur->is_valid()) {
         if (*cur == b.id) return false;   // cycle
-        const auto st = budgets_.snapshots();
+        const auto st = budgets.snapshots();
         bool found = false;
         for (const auto& c : st) if (c.id == *cur) { found = true; cur = c.parent; break; }
         if (!found) break;

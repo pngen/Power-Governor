@@ -13,8 +13,10 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace pgd {
@@ -156,25 +158,31 @@ struct CoordShared {
   std::mutex mu;
   CoordinatorEpoch epoch;
   std::map<WorkerId, WorkerBootId> workers;
-  std::map<WorkerId, ObservationGeneration> obs_hwm;
+  // (worker, boot) pairs a restarted incarnation superseded; they never register again.
+  std::set<std::pair<std::uint64_t, std::uint64_t>> retired;
+  // Observation high-water mark per worker incarnation (a reconnect keeps it).
+  std::map<std::pair<std::uint64_t, std::uint64_t>, ObservationGeneration> obs_hwm;
   std::atomic<bool> shutdown{false};
 };
 
-inline bool fence_obs(const CoordShared& cs, CoordinatorEpoch epoch, WorkerBootId boot,
+// Messages are fenced against the incarnation registered on their own connection.
+inline bool fence_obs(const CoordShared& cs, WorkerId conn_worker, CoordinatorEpoch epoch, WorkerBootId boot,
                     ObservationGeneration og, WorkerId w, std::string& why) {
   if (epoch != cs.epoch) { why = "STALE_EPOCH"; return false; }
+  if (w != conn_worker) { why = "WORKER_MISMATCH"; return false; }
   auto it = cs.workers.find(w);
   if (it == cs.workers.end() || it->second != boot) { why = "STALE_BOOT"; return false; }
-  auto hi = cs.obs_hwm.find(w);
+  auto hi = cs.obs_hwm.find({w.raw(), boot.raw()});
   if (hi != cs.obs_hwm.end() && og < hi->second) { why = "STALE_OBSERVATION"; return false; }
   return true;
 }
 
-inline bool fence_epoch_boot(const CoordShared& cs, CoordinatorEpoch epoch, WorkerBootId boot, std::string& why) {
+inline bool fence_epoch_boot(const CoordShared& cs, WorkerId conn_worker, CoordinatorEpoch epoch, WorkerBootId boot,
+                             std::string& why) {
   if (epoch != cs.epoch) { why = "STALE_EPOCH"; return false; }
-  for (const auto& [w, b] : cs.workers) { (void)w; if (b == boot) return true; }
-  why = "STALE_BOOT";
-  return false;
+  auto it = cs.workers.find(conn_worker);
+  if (it == cs.workers.end() || it->second != boot) { why = "STALE_BOOT"; return false; }
+  return true;
 }
 
 inline void handle_worker(CoordShared& cs, SOCKET peer) {
@@ -183,24 +191,36 @@ inline void handle_worker(CoordShared& cs, SOCKET peer) {
   if (f.type != MsgType::REGISTER) { send_error(peer, 0, "expected REGISTER"); close_socket(peer); return; }
   auto reg = decode_register(f);
   if (!reg) { send_error(peer, 0, "malformed register"); close_socket(peer); return; }
+  bool refused = false;
   {
     std::lock_guard<std::mutex> lk(cs.mu);
-    cs.workers[reg->worker] = reg->boot;
-    cs.obs_hwm[reg->worker] = ObservationGeneration();
+    // A worker restarted with a fresh boot supersedes its prior incarnation for good.
+    if (cs.retired.count({reg->worker.raw(), reg->boot.raw()}) != 0) {
+      refused = true;
+    } else {
+      auto cur = cs.workers.find(reg->worker);
+      if (cur != cs.workers.end() && cur->second != reg->boot) cs.retired.insert({reg->worker.raw(), cur->second.raw()});
+      cs.workers[reg->worker] = reg->boot;
+    }
   }
+  if (refused) { send_ack(peer, reg->worker.raw(), false, "STALE_BOOT"); close_socket(peer); return; }
+  const WorkerId conn_worker = reg->worker;
   // reply with the current epoch so the worker can fence its own messages
   { std::lock_guard<std::mutex> lk(cs.mu); send_ack(peer, reg->worker.raw(), true, std::to_string(cs.epoch.raw())); }
 
   while (!cs.shutdown.load()) {
     Frame m;
     if (!recv_frame(peer, m)) break;
+    // A value the typed model rejects (negative power, out-of-order sample, ...) fails the
+    // message, never the coordinator.
+    try {
     if (m.type == MsgType::POWER_OBSERVATION) {
       auto po = decode_power_obs(m);
       if (!po) { send_error(peer, 0, "malformed observation"); continue; }
       std::string why; bool ok;
       { std::lock_guard<std::mutex> lk(cs.mu);
-        ok = fence_obs(cs, po->epoch, po->boot, po->obs_gen, po->worker, why);
-        if (ok) { cs.obs_hwm[po->worker] = po->obs_gen; }
+        ok = fence_obs(cs, conn_worker, po->epoch, po->boot, po->obs_gen, po->worker, why);
+        if (ok) { cs.obs_hwm[{po->worker.raw(), po->boot.raw()}] = po->obs_gen; }
       }
       if (!ok) { send_error(peer, po->obs_gen.raw(), why); continue; }
       BackendSample s;
@@ -214,14 +234,14 @@ inline void handle_worker(CoordShared& cs, SOCKET peer) {
       auto th = decode_thermal_obs(m);
       if (!th) { send_error(peer, 0, "malformed thermal"); continue; }
       std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_obs(cs, th->epoch, th->boot, th->obs_gen, th->worker, why); if (ok) cs.obs_hwm[th->worker] = th->obs_gen; }
+      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_obs(cs, conn_worker, th->epoch, th->boot, th->obs_gen, th->worker, why); if (ok) cs.obs_hwm[{th->worker.raw(), th->boot.raw()}] = th->obs_gen; }
       if (!ok) { send_error(peer, th->obs_gen.raw(), why); continue; }
       send_ack(peer, th->obs_gen.raw(), true, "accepted");
     } else if (m.type == MsgType::RESERVE) {
       auto rr = decode_reserve(m);
       if (!rr) { send_error(peer, 0, "malformed reserve"); continue; }
       std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, rr->epoch, rr->boot, why); }
+      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, rr->epoch, rr->boot, why); }
       if (!ok) { send_error(peer, 0, why); continue; }
       // create + reserve on the governor
       auto plan = cs.gov->plan_reservation(rr->workload, WorkloadPowerClass::THROUGHPUT, rr->scope,
@@ -235,7 +255,7 @@ inline void handle_worker(CoordShared& cs, SOCKET peer) {
       auto ba = decode_budget_action(m);
       if (!ba) { send_error(peer, 0, "malformed action"); continue; }
       std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, ba->epoch, ba->boot, why); }
+      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, ba->epoch, ba->boot, why); }
       if (!ok) { send_error(peer, 0, why); continue; }
       auto act = (m.type == MsgType::ACTIVATE) ? cs.gov->activate_reservation(ba->reservation, ba->budget_gen, Timestamp()) : cs.gov->release_reservation(ba->reservation, ba->budget_gen, Timestamp());
       send_ack(peer, ba->reservation.raw(), act.ok, act.reason);
@@ -243,13 +263,16 @@ inline void handle_worker(CoordShared& cs, SOCKET peer) {
       auto dr = decode_reserve(m);
       if (!dr) { send_error(peer, 0, "malformed decision"); continue; }
       std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, dr->epoch, dr->boot, why); }
+      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, dr->epoch, dr->boot, why); }
       if (!ok) { send_error(peer, 0, why); continue; }
       auto dec = cs.gov->decide_for(dr->budget, dr->workload, WorkloadPowerClass::THROUGHPUT, Watts(double(dr->requested_mw)/1000.0), Joules(0), 1.0, Timestamp());
       send_ack(peer, dr->workload.raw(), true, std::string(to_string(dec.verdict)) + " " + dec.digest);
     } else if (m.type == MsgType::SNAPSHOT_REQUEST) {
       std::lock_guard<std::mutex> lk(cs.mu); send_ack(peer, 0, true, cs.gov->state_digest());
     } else { send_error(peer, 0, "unknown message"); }
+    } catch (const std::exception& ex) {
+      send_error(peer, 0, std::string("invalid message: ") + ex.what());
+    }
   }
   close_socket(peer);
 }

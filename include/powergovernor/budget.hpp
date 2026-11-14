@@ -74,6 +74,14 @@ class BudgetManager {
   // Remove attributed usage along the chain. Rejects underflow (accounting divergence).
   bool deactivate(BudgetId id, Watts amount, ReservationId rid, BudgetGeneration budget_gen);
 
+  // Move capacity a reservation already holds from reserved to used along the chain (activation),
+  // so an active reservation is booked exactly once. Rejects stale generation and over-move.
+  bool promote(BudgetId id, Watts amount, ReservationId rid, BudgetGeneration budget_gen);
+
+  // Recovery only: re-book capacity a restored reservation held when the state was saved, exactly
+  // as it was booked (no capacity or generation re-check). Every budget on the chain must exist.
+  bool restore_booking(BudgetId id, Watts amount, bool used);
+
   // Current available capacity for a budget, bounded by every ancestor on the chain.
   Watts available(BudgetId id) const;
   Watts reserved(BudgetId id) const noexcept;
@@ -116,6 +124,15 @@ class BudgetManager {
 };
 
 inline bool BudgetManager::install(const PowerBudget& b) {
+  // A budget may never be its own ancestor: walking such a chain would book one reservation
+  // repeatedly on every budget of the cycle.
+  std::optional<BudgetId> up = b.parent;
+  for (std::size_t steps = 0; up && up->is_valid(); ++steps) {
+    if (*up == b.id || steps > states_.size()) return false;
+    auto pit = states_.find(*up);
+    if (pit == states_.end()) break;
+    up = pit->second.cfg.parent;
+  }
   auto it = states_.find(b.id);
   if (it == states_.end()) {
     states_[b.id] = State{b, Watts(0.0), Watts(0.0)};
@@ -216,6 +233,38 @@ inline bool BudgetManager::deactivate(BudgetId id, Watts amount, ReservationId r
   for (const BudgetId b : chain(id)) {
     auto bit = states_.find(b);
     if (bit != states_.end()) bit->second.used = Watts::clamped(bit->second.used.value() - amount.value());
+  }
+  return true;
+}
+
+inline bool BudgetManager::promote(BudgetId id, Watts amount, ReservationId rid, BudgetGeneration budget_gen) {
+  (void)rid;
+  auto it = states_.find(id);
+  if (it == states_.end()) return false;
+  if (it->second.cfg.generation != budget_gen) return false;
+  if (amount.value() < 0.0 || !std::isfinite(amount.value())) return false;
+  for (const BudgetId b : chain(id)) {
+    auto bit = states_.find(b);
+    if (bit == states_.end()) return false;
+    if (bit->second.reserved.value() + 1e-9 < amount.value()) return false;  // not held
+  }
+  for (const BudgetId b : chain(id)) {
+    auto bit = states_.find(b);
+    bit->second.reserved = Watts::clamped(bit->second.reserved.value() - amount.value());
+    bit->second.used = Watts::clamped(bit->second.used.value() + amount.value());
+  }
+  return true;
+}
+
+inline bool BudgetManager::restore_booking(BudgetId id, Watts amount, bool used) {
+  if (amount.value() < 0.0 || !std::isfinite(amount.value())) return false;
+  const std::vector<BudgetId> c = chain(id);
+  if (c.empty()) return false;
+  for (const BudgetId b : c) if (states_.find(b) == states_.end()) return false;
+  for (const BudgetId b : c) {
+    State& s = states_.find(b)->second;
+    if (used) s.used = Watts::clamped(s.used.value() + amount.value());
+    else s.reserved = Watts::clamped(s.reserved.value() + amount.value());
   }
   return true;
 }

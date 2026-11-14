@@ -128,10 +128,12 @@ class ReservationManager {
   }
 
   // Verify no reservations are leaked: every non-released/expired reservation must still be within
-  // its validity window and must not be double-released.
+  // its validity window and must not be double-released; an expired reservation that still holds
+  // capacity is leaked until it is released.
   bool audit_no_leaks(Timestamp now) const noexcept {
     for (const auto& [k, r] : map_) {
       (void)k;
+      if (holds_expired_capacity(r)) return false;
       if (r.state == ReservationState::RELEASED || r.state == ReservationState::EXPIRED) continue;
       if (r.created.is_zero() == false) {
         const Duration age = now.elapsed_since(r.created);
@@ -151,6 +153,15 @@ class ReservationManager {
     if (r.created.is_zero()) return false;
     return now.elapsed_since(r.created) > r.validity;
   }
+
+ public:
+  // An expired reservation that expired after reserving still holds its reserved capacity (only
+  // reserve() books it, and expiry before reserve() books nothing).
+  static bool holds_expired_capacity(const Reservation& r) noexcept {
+    return r.state == ReservationState::EXPIRED && r.reserved_power.is_positive();
+  }
+
+ private:
 
   std::unordered_map<ReservationId, Reservation> map_;
 };
@@ -223,7 +234,8 @@ inline ReservationManager::Result ReservationManager::activate(
   if (r.budget_generation != budget_gen) {
     return Result{false, "stale activation: budget generation changed"};
   }
-  const bool ok = budgets.activate(r.budget, r.requested_power, id, budget_gen);
+  // The capacity booked by reserve() becomes the active usage; it is never booked twice.
+  const bool ok = budgets.promote(r.budget, r.reserved_power, id, budget_gen);
   if (!ok) return Result{false, "budget activate failed"};
   r.state = ReservationState::ACTIVE;
   r.activated_at = now;
@@ -246,19 +258,19 @@ inline ReservationManager::Result ReservationManager::release(
     ReservationId id, BudgetManager& budgets, BudgetGeneration budget_gen, Timestamp now) {
   Reservation& r = mutable_get(id);
   if (r.state == ReservationState::RELEASED) return Result{false, "double release"};
-  if (r.state == ReservationState::EXPIRED) return Result{false, "already expired"};
+  // An expired reservation that still holds capacity is released to return it.
+  if (r.state == ReservationState::EXPIRED && !holds_expired_capacity(r)) return Result{false, "already expired"};
   if (r.budget_generation.is_null() &&
       (r.state == ReservationState::ADMITTED || r.state == ReservationState::ACTIVE)) {
     return Result{false, "release with unknown budget generation"};
   }
-  const bool released = budgets.release(r.budget, r.reserved_power, id, budget_gen);
+  // Return exactly the capacity this reservation holds: its usage once active, its reservation
+  // otherwise (nothing before reserve()).
+  const bool released = (r.state == ReservationState::ACTIVE)
+      ? budgets.deactivate(r.budget, r.reserved_power, id, budget_gen)
+      : budgets.release(r.budget, r.reserved_power, id, budget_gen);
   if (!released) {
     return Result{false, "budget release failed (over-release/stale generation)"};
-  }
-  // A reservation that was activated has attributed usage; release removes it only once.
-  if (r.state == ReservationState::ACTIVE || r.state == ReservationState::ADMITTED ||
-      r.state == ReservationState::RESERVED) {
-    budgets.deactivate(r.budget, r.reserved_power, id, budget_gen);
   }
   r.state = ReservationState::RELEASED;
   r.released_at = now;
