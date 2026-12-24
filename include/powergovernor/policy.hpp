@@ -6,7 +6,10 @@
 // decisions and reservations under a stale policy are never silently authoritative unless a caller
 // explicitly grand-fathers them through the authority envelope.
 #pragma once
+#include <cmath>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include "ids.hpp"
@@ -110,6 +113,7 @@ struct PowerPolicy {
            fleet_hard_cap == o.fleet_hard_cap && node_hard_cap == o.node_hard_cap &&
            device_hard_cap == o.device_hard_cap && soft_target == o.soft_target &&
            energy_window == o.energy_window && burst_limits == o.burst_limits &&
+           thermal_thresholds == o.thermal_thresholds && class_rules == o.class_rules &&
            default_priority == o.default_priority &&
            min_reserve_fraction == o.min_reserve_fraction &&
            oversubscription == o.oversubscription && degraded_mode == o.degraded_mode &&
@@ -157,14 +161,23 @@ struct PowerPolicy {
 };
 
 inline void PowerPolicy::validate() const {
-  if (min_reserve_fraction < 0.0 || min_reserve_fraction > 1.0) {
+  if (!(min_reserve_fraction >= 0.0 && min_reserve_fraction <= 1.0)) {
     throw std::invalid_argument("pg::PowerPolicy::validate: min_reserve_fraction outside [0,1]");
   }
-  if (oversubscription.max_overcommit_factor < 1.0) {
+  if (!(oversubscription.max_overcommit_factor >= 1.0) || !std::isfinite(oversubscription.max_overcommit_factor)) {
     throw std::invalid_argument("pg::PowerPolicy::validate: max_overcommit_factor < 1");
   }
   if (energy_window.enforce && energy_window.budget.is_zero()) {
     throw std::invalid_argument("pg::PowerPolicy::validate: enforced energy window has zero budget");
+  }
+  const ThermalThresholds& t = thermal_thresholds;
+  if (!(t.cool_max <= t.normal_max && t.normal_max < t.hot_max && t.normal_max <= t.warm_max && t.warm_max <= t.hot_max) ||
+      t.recovery_margin.value() < 0.0 || t.constrained_confirm_count < 1 ||
+      !(t.constrained_reduction >= 0.0 && t.constrained_reduction <= 1.0)) {
+    throw std::invalid_argument("pg::PowerPolicy::validate: impossible thermal thresholds");
+  }
+  if (observation_freshness > observation_stale || observation_stale > observation_expired) {
+    throw std::invalid_argument("pg::PowerPolicy::validate: freshness limits out of order");
   }
 }
 

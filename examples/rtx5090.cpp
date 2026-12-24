@@ -42,6 +42,8 @@ int main() {
   CudaProbeResult probe = backend.run_probe(n);
   std::printf("probe: n=%d verified=%s elapsed=%.3f ms (REAL CUDA)\n", n,
               probe.verified ? "yes" : "no", probe.elapsed_seconds * 1000.0);
+  if (!probe.ok || !probe.verified) { std::printf("FAILED: the CUDA workload was not proven\n"); return 1; }
+  if (!base.power || !base.temperature) { std::printf("FAILED: no NVML telemetry for this device\n"); return 1; }
 
   BackendSample post = backend.sample();
   double post_w = post.power ? post.power->value() : 0.0;
@@ -94,6 +96,7 @@ int main() {
   if (dcon.verdict != DecisionVerdict::ALLOW_WITH_LIMIT && dcon.verdict != DecisionVerdict::THROTTLE &&
       dcon.verdict != DecisionVerdict::DEFER) {
     std::printf("UNEXPECTED: constrained budget did not limit/throttle/defer\n");
+    return 1;
   }
 
   PowerPolicy pol3 = PowerPolicy::defaults();
@@ -110,7 +113,8 @@ int main() {
   pg_rtx_probe(1, &after);
   std::printf("after release: free mem=%llu MiB (bounded, justifiable delta only)\n",
               after.free_bytes / (1024 * 1024));
-  std::printf("accounting consistent: %s\n", gov.accounting_consistent() ? "yes" : "no");
-  return 0;
+  const bool consistent = gov.accounting_consistent();
+  std::printf("accounting consistent: %s\n", consistent ? "yes" : "no");
+  return consistent ? 0 : 1;
 #endif
 }

@@ -60,7 +60,8 @@ class ChangeHistory {
     if (entries_.size() > max_) entries_.erase(entries_.begin());
   }
 
-  const std::vector<ChangeEntry>& entries() const noexcept { return entries_; }
+  const std::vector<ChangeEntry>& entries() const& noexcept { return entries_; }
+  std::vector<ChangeEntry> entries() && { return std::move(entries_); }   // of a copy, as Governor::history() returns
   std::size_t size() const noexcept { return entries_.size(); }
   void clear() noexcept { entries_.clear(); }
 

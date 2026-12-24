@@ -8,6 +8,8 @@
 // Every mutation also carries the BudgetGeneration the operation was created under; a mutation with
 // a stale generation (because the budget was reissued) is rejected, preventing generation rollback.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -102,7 +104,15 @@ class BudgetManager {
     std::vector<PowerBudget> out;
     out.reserve(states_.size());
     for (const auto& [id, s] : states_) { (void)id; out.push_back(s.cfg); }
+    std::sort(out.begin(), out.end(), [](const PowerBudget& a, const PowerBudget& b) { return a.id < b.id; });
     return out;
+  }
+
+  // Recovery only: the policy generation of every budget, in the order of snapshots().
+  void set_policy_generations(const std::vector<std::uint64_t>& gens) {
+    const std::vector<PowerBudget> all = snapshots();
+    for (std::size_t i = 0; i < gens.size() && i < all.size(); ++i)
+      states_[all[i].id].cfg.policy_generation = PolicyGeneration::from_raw(gens[i]);
   }
 
   void clear() noexcept { states_.clear(); }
@@ -115,15 +125,20 @@ class BudgetManager {
   };
 
   Watts own_available(const State& s) const noexcept {
-    const double avail = s.cfg.hard_max.value() - s.reserved.value() - s.used.value();
+    // The minimum reserve is held back from every reservation.
+    const double avail = s.cfg.hard_max.value() - s.cfg.min_reserve.value() - s.reserved.value() - s.used.value();
     return Watts::clamped(avail);
   }
   bool chain_has_capacity(BudgetId id, Watts amount) const noexcept;
+  // An informational ancestor enforces no capacity.
+  static bool bounds(const State& s, BudgetId target) noexcept { return s.cfg.authoritative || s.cfg.id == target; }
 
   std::unordered_map<BudgetId, State> states_;
 };
 
 inline bool BudgetManager::install(const PowerBudget& b) {
+  if (!b.id.is_valid() || b.generation.is_null()) return false;
+  if (b.min_reserve > b.hard_max) return false;
   // A budget may never be its own ancestor: walking such a chain would book one reservation
   // repeatedly on every budget of the cycle.
   std::optional<BudgetId> up = b.parent;
@@ -142,8 +157,37 @@ inline bool BudgetManager::install(const PowerBudget& b) {
   if (b.generation <= it->second.cfg.generation) {
     return false;
   }
-  // Preserve accounting across a re-issue of the same budget id.
-  it->second.cfg = b;
+  // Preserve accounting across a re-issue of the same budget id: what is booked has to fit the new
+  // limit, and moves along when the budget gets another parent.
+  State& s = it->second;
+  const double booked = s.reserved.value() + s.used.value();
+  if (b.authoritative && booked > b.hard_max.value() + 1e-9) return false;
+  const std::vector<BudgetId> before = chain(b.id);
+  const PowerBudget previous = s.cfg;
+  s.cfg = b;
+  const std::vector<BudgetId> after = chain(b.id);
+  auto on = [](const std::vector<BudgetId>& c, BudgetId x) { return std::find(c.begin(), c.end(), x) != c.end(); };
+  if (booked > 0.0) {
+    for (const BudgetId a : after) {
+      if (on(before, a)) continue;
+      auto pit = states_.find(a);
+      if (pit == states_.end() ||
+          (pit->second.cfg.authoritative && own_available(pit->second).value() + 1e-9 < booked)) {
+        s.cfg = previous;
+        return false;
+      }
+    }
+    auto shift = [&](const std::vector<BudgetId>& from, const std::vector<BudgetId>& other, double sign) {
+      for (const BudgetId a : from) {
+        auto pit = states_.find(a);
+        if (pit == states_.end() || on(other, a)) continue;
+        pit->second.reserved = Watts::clamped(pit->second.reserved.value() + sign * s.reserved.value());
+        pit->second.used = Watts::clamped(pit->second.used.value() + sign * s.used.value());
+      }
+    };
+    shift(before, after, -1.0);
+    shift(after, before, 1.0);
+  }
   return true;
 }
 
@@ -156,7 +200,7 @@ inline std::vector<BudgetId> BudgetManager::chain(BudgetId id) const {
     auto it = states_.find(*cur);
     if (it == states_.end()) break;
     cur = it->second.cfg.parent;
-    if (++guard > 64) break;  // defensive; an acyclic tree will never reach this
+    if (++guard > states_.size()) break;  // defensive; an acyclic tree will never reach this
   }
   return out;
 }
@@ -165,7 +209,7 @@ inline bool BudgetManager::chain_has_capacity(BudgetId id, Watts amount) const n
   for (const BudgetId b : chain(id)) {
     auto it = states_.find(b);
     if (it == states_.end()) return false;
-    if (double(own_available(it->second).value()) + 1e-9 < amount.value()) return false;
+    if (bounds(it->second, id) && double(own_available(it->second).value()) + 1e-9 < amount.value()) return false;
   }
   return true;
 }
@@ -279,6 +323,7 @@ inline Watts BudgetManager::available(BudgetId id) const {
   for (const BudgetId b : chain(id)) {
     auto bit = states_.find(b);
     if (bit == states_.end()) return Watts(0.0);
+    if (!bounds(bit->second, id)) continue;
     const Watts a = own_available(bit->second);
     avail = Watts(std::min(avail.value(), a.value()));
   }
@@ -301,7 +346,7 @@ inline Watts BudgetManager::hard_max(BudgetId id) const noexcept {
 inline bool BudgetManager::accounting_consistent() const noexcept {
   for (const auto& [id, s] : states_) {
     const double booked = s.reserved.value() + s.used.value();
-    if (booked + 1e-9 > s.cfg.hard_max.value()) return false;
+    if (s.cfg.authoritative && booked > s.cfg.hard_max.value() + 1e-9) return false;
     (void)id;
   }
   return true;

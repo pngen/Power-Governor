@@ -8,14 +8,18 @@
 #include "powergovernor/protocol.hpp"
 
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -155,13 +159,19 @@ bool worker_run(const WorkerCtx& ctx0, const std::vector<std::string>& cmds,
 // --- coordinator-side ------------------------------------------------
 struct CoordShared {
   Governor* gov;
-  std::mutex mu;
+  const Clock* clock;
+  std::mutex mu;   // held from the fence to the effect, never while sending
   CoordinatorEpoch epoch;
   std::map<WorkerId, WorkerBootId> workers;
   // (worker, boot) pairs a restarted incarnation superseded; they never register again.
   std::set<std::pair<std::uint64_t, std::uint64_t>> retired;
-  // Observation high-water mark per worker incarnation (a reconnect keeps it).
-  std::map<std::pair<std::uint64_t, std::uint64_t>, ObservationGeneration> obs_hwm;
+  // Observation high-water mark per worker incarnation and epoch (a reconnect keeps it).
+  std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, ObservationGeneration> obs_hwm;
+  // Which incarnation made a reservation; nobody else activates or releases it.
+  std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> owner;
+  // The accelerator a worker reports, and how far its samples have come (source time).
+  std::map<WorkerId, AcceleratorId> accel;
+  std::map<AcceleratorId, std::int64_t> sampled_at;
   std::atomic<bool> shutdown{false};
 };
 
@@ -172,8 +182,8 @@ inline bool fence_obs(const CoordShared& cs, WorkerId conn_worker, CoordinatorEp
   if (w != conn_worker) { why = "WORKER_MISMATCH"; return false; }
   auto it = cs.workers.find(w);
   if (it == cs.workers.end() || it->second != boot) { why = "STALE_BOOT"; return false; }
-  auto hi = cs.obs_hwm.find({w.raw(), boot.raw()});
-  if (hi != cs.obs_hwm.end() && og < hi->second) { why = "STALE_OBSERVATION"; return false; }
+  auto hi = cs.obs_hwm.find({w.raw(), boot.raw(), epoch.raw()});
+  if (hi != cs.obs_hwm.end() && og <= hi->second) { why = "STALE_OBSERVATION"; return false; }
   return true;
 }
 
@@ -185,118 +195,188 @@ inline bool fence_epoch_boot(const CoordShared& cs, WorkerId conn_worker, Coordi
   return true;
 }
 
-inline void handle_worker(CoordShared& cs, SOCKET peer) {
-  Frame f;
-  if (!recv_frame(peer, f)) { close_socket(peer); return; }
-  if (f.type != MsgType::REGISTER) { send_error(peer, 0, "expected REGISTER"); close_socket(peer); return; }
-  auto reg = decode_register(f);
-  if (!reg) { send_error(peer, 0, "malformed register"); close_socket(peer); return; }
-  bool refused = false;
-  {
-    std::lock_guard<std::mutex> lk(cs.mu);
-    // A worker restarted with a fresh boot supersedes its prior incarnation for good.
-    if (cs.retired.count({reg->worker.raw(), reg->boot.raw()}) != 0) {
-      refused = true;
-    } else {
-      auto cur = cs.workers.find(reg->worker);
-      if (cur != cs.workers.end() && cur->second != reg->boot) cs.retired.insert({reg->worker.raw(), cur->second.raw()});
-      cs.workers[reg->worker] = reg->boot;
-    }
-  }
-  if (refused) { send_ack(peer, reg->worker.raw(), false, "STALE_BOOT"); close_socket(peer); return; }
-  const WorkerId conn_worker = reg->worker;
-  // reply with the current epoch so the worker can fence its own messages
-  { std::lock_guard<std::mutex> lk(cs.mu); send_ack(peer, reg->worker.raw(), true, std::to_string(cs.epoch.raw())); }
+struct Reply { bool ok = false; std::uint64_t id = 0; std::string msg; bool plain = false; };   // plain: ACK also when !ok
 
-  while (!cs.shutdown.load()) {
-    Frame m;
-    if (!recv_frame(peer, m)) break;
-    // A value the typed model rejects (negative power, out-of-order sample, ...) fails the
-    // message, never the coordinator.
-    try {
-    if (m.type == MsgType::POWER_OBSERVATION) {
+// The effect of one message. Called with cs.mu held, so that nothing changes between the fence and
+// the effect it allows.
+inline Reply handle_message(CoordShared& cs, WorkerId conn_worker, const Frame& m) {
+  const Timestamp now = cs.clock->now();
+  std::string why;
+  auto refuse = [](std::string msg, std::uint64_t id = 0) { return Reply{false, id, std::move(msg)}; };
+  // Samples are ordered by their source and aged by our own clock: another host's clock says nothing
+  // about how old they are here.
+  auto observe = [&](const BackendSample& s, WorkerId w, WorkerBootId boot, AcceleratorId accel, ObservationGeneration og,
+                     std::int64_t source_ns) {
+    auto last = cs.sampled_at.find(accel);
+    if (last != cs.sampled_at.end() && source_ns < last->second) return refuse("OUT_OF_ORDER", og.raw());
+    cs.gov->observe_backend(s, now, accel);
+    cs.obs_hwm[{w.raw(), boot.raw(), cs.epoch.raw()}] = og;
+    cs.sampled_at[accel] = source_ns;
+    cs.accel[w] = accel;
+    return Reply{true, og.raw(), "accepted"};
+  };
+  switch (m.type) {
+    case MsgType::POWER_OBSERVATION: {
       auto po = decode_power_obs(m);
-      if (!po) { send_error(peer, 0, "malformed observation"); continue; }
-      std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu);
-        ok = fence_obs(cs, conn_worker, po->epoch, po->boot, po->obs_gen, po->worker, why);
-        if (ok) { cs.obs_hwm[{po->worker.raw(), po->boot.raw()}] = po->obs_gen; }
-      }
-      if (!ok) { send_error(peer, po->obs_gen.raw(), why); continue; }
+      if (!po) return refuse("malformed observation");
+      if (!fence_obs(cs, conn_worker, po->epoch, po->boot, po->obs_gen, po->worker, why)) return refuse(why, po->obs_gen.raw());
       BackendSample s;
       if (po->has_power) s.power = Watts(double(po->power_mw) / 1000.0);
       if (po->has_temp) s.temperature = Celsius(double(po->temp_centi) / 100.0);
       if (po->has_util) s.utilization = Utilization(double(po->utilization_bp) / 10000.0);
+      if (!s.any_present()) return refuse("empty observation", po->obs_gen.raw());
       s.throttled = po->throttled; s.provenance = EnergyProvenance::REPORTED; s.source = "worker";
-      cs.gov->observe_backend(s, Timestamp(po->timestamp_ns));
-      send_ack(peer, po->obs_gen.raw(), true, "accepted");
-    } else if (m.type == MsgType::THERMAL_OBSERVATION) {
+      return observe(s, po->worker, po->boot, po->accel, po->obs_gen, po->timestamp_ns);
+    }
+    case MsgType::THERMAL_OBSERVATION: {
       auto th = decode_thermal_obs(m);
-      if (!th) { send_error(peer, 0, "malformed thermal"); continue; }
-      std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_obs(cs, conn_worker, th->epoch, th->boot, th->obs_gen, th->worker, why); if (ok) cs.obs_hwm[{th->worker.raw(), th->boot.raw()}] = th->obs_gen; }
-      if (!ok) { send_error(peer, th->obs_gen.raw(), why); continue; }
-      send_ack(peer, th->obs_gen.raw(), true, "accepted");
-    } else if (m.type == MsgType::RESERVE) {
+      if (!th) return refuse("malformed thermal");
+      if (!fence_obs(cs, conn_worker, th->epoch, th->boot, th->obs_gen, th->worker, why)) return refuse(why, th->obs_gen.raw());
+      if (!th->has_temp) return refuse("empty observation", th->obs_gen.raw());
+      BackendSample s;
+      s.temperature = Celsius(double(th->temp_centi) / 100.0);
+      s.provenance = EnergyProvenance::REPORTED; s.source = "worker";
+      return observe(s, th->worker, th->boot, th->accel, th->obs_gen, th->timestamp_ns);
+    }
+    case MsgType::RESERVE: {
       auto rr = decode_reserve(m);
-      if (!rr) { send_error(peer, 0, "malformed reserve"); continue; }
-      std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, rr->epoch, rr->boot, why); }
-      if (!ok) { send_error(peer, 0, why); continue; }
-      // create + reserve on the governor
-      auto plan = cs.gov->plan_reservation(rr->workload, WorkloadPowerClass::THROUGHPUT, rr->scope,
-          rr->budget, Watts(double(rr->requested_mw)/1000.0), Joules(double(rr->requested_mj)/1000.0),
-          PolicyGeneration::first(), DeviceGeneration::first(), Timestamp(rr->timestamp_ns), Duration::nanoseconds(rr->validity_ns));
-      if (!plan.ok) { send_error(peer, 0, "plan:" + plan.reason); continue; }
-      auto res = cs.gov->reserve_reservation(plan.id, rr->budget_gen, Timestamp(rr->timestamp_ns));
-      if (!res.ok) { send_error(peer, 0, "reserve:" + res.reason); continue; }
-      send_ack(peer, rr->workload.raw(), true, std::to_string(plan.id.raw()));
-    } else if (m.type == MsgType::ACTIVATE || m.type == MsgType::RELEASE) {
+      if (!rr) return refuse("malformed reserve");
+      if (!fence_epoch_boot(cs, conn_worker, rr->epoch, rr->boot, why)) return refuse(why);
+      auto plan = cs.gov->plan_reservation(rr->workload, static_cast<WorkloadPowerClass>(rr->cls), rr->scope, rr->budget,
+          Watts(double(rr->requested_mw)/1000.0), Joules(double(rr->requested_mj)/1000.0), rr->policy_gen, rr->device_gen,
+          now, Duration::nanoseconds(rr->validity_ns));
+      if (!plan.ok) return refuse("plan:" + plan.reason);
+      auto res = cs.gov->reserve_reservation(plan.id, rr->budget_gen, now);
+      if (!res.ok) {
+        cs.gov->revoke_reservation(plan.id, now);   // a refused plan is not kept
+        return refuse("reserve:" + res.reason);
+      }
+      cs.owner[plan.id.raw()] = {conn_worker.raw(), rr->boot.raw()};
+      return Reply{true, rr->workload.raw(), std::to_string(plan.id.raw())};
+    }
+    case MsgType::ACTIVATE:
+    case MsgType::RELEASE: {
       auto ba = decode_budget_action(m);
-      if (!ba) { send_error(peer, 0, "malformed action"); continue; }
-      std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, ba->epoch, ba->boot, why); }
-      if (!ok) { send_error(peer, 0, why); continue; }
-      auto act = (m.type == MsgType::ACTIVATE) ? cs.gov->activate_reservation(ba->reservation, ba->budget_gen, Timestamp()) : cs.gov->release_reservation(ba->reservation, ba->budget_gen, Timestamp());
-      send_ack(peer, ba->reservation.raw(), act.ok, act.reason);
-    } else if (m.type == MsgType::DECISION_REQUEST) {
+      if (!ba) return refuse("malformed action");
+      if (!fence_epoch_boot(cs, conn_worker, ba->epoch, ba->boot, why)) return refuse(why);
+      auto own = cs.owner.find(ba->reservation.raw());
+      if (own == cs.owner.end() || own->second != std::pair(conn_worker.raw(), ba->boot.raw()))
+        return refuse("NOT_OWNER", ba->reservation.raw());
+      const bool release = m.type == MsgType::RELEASE;
+      auto act = release ? cs.gov->release_reservation(ba->reservation, ba->budget_gen, now)
+                         : cs.gov->activate_reservation(ba->reservation, ba->budget_gen, now);
+      if (release && act.ok) cs.owner.erase(own);
+      return Reply{act.ok, ba->reservation.raw(), act.reason, true};
+    }
+    case MsgType::DECISION_REQUEST: {
       auto dr = decode_reserve(m);
-      if (!dr) { send_error(peer, 0, "malformed decision"); continue; }
-      std::string why; bool ok;
-      { std::lock_guard<std::mutex> lk(cs.mu); ok = fence_epoch_boot(cs, conn_worker, dr->epoch, dr->boot, why); }
-      if (!ok) { send_error(peer, 0, why); continue; }
-      auto dec = cs.gov->decide_for(dr->budget, dr->workload, WorkloadPowerClass::THROUGHPUT, Watts(double(dr->requested_mw)/1000.0), Joules(0), 1.0, Timestamp());
-      send_ack(peer, dr->workload.raw(), true, std::string(to_string(dec.verdict)) + " " + dec.digest);
-    } else if (m.type == MsgType::SNAPSHOT_REQUEST) {
-      std::lock_guard<std::mutex> lk(cs.mu); send_ack(peer, 0, true, cs.gov->state_digest());
-    } else { send_error(peer, 0, "unknown message"); }
-    } catch (const std::exception& ex) {
-      send_error(peer, 0, std::string("invalid message: ") + ex.what());
+      if (!dr) return refuse("malformed decision");
+      if (!fence_epoch_boot(cs, conn_worker, dr->epoch, dr->boot, why)) return refuse(why);
+      auto accel = cs.accel.find(conn_worker);
+      auto dec = cs.gov->decide_for(dr->budget, dr->workload, static_cast<WorkloadPowerClass>(dr->cls),
+          Watts(double(dr->requested_mw)/1000.0), Joules(double(dr->requested_mj)/1000.0), 1.0, now,
+          accel == cs.accel.end() ? AcceleratorId() : accel->second);
+      return Reply{true, dr->workload.raw(), std::string(to_string(dec.verdict)) + " " + dec.digest};
+    }
+    case MsgType::SNAPSHOT_REQUEST:
+      return Reply{true, 0, cs.gov->state_digest()};
+    default:
+      return refuse("unknown message");
+  }
+}
+
+// Registers a worker incarnation. One restarted with a fresh boot supersedes the prior one for good
+// and gives back what that one had reserved.
+inline Reply register_worker(CoordShared& cs, const RegisterMsg& reg) {
+  std::lock_guard<std::mutex> lk(cs.mu);
+  if (!reg.worker.is_valid() || !reg.boot.is_valid()) return Reply{false, reg.worker.raw(), "INVALID_IDENTITY", true};
+  if (cs.retired.count({reg.worker.raw(), reg.boot.raw()}) != 0) return Reply{false, reg.worker.raw(), "STALE_BOOT", true};
+  auto cur = cs.workers.find(reg.worker);
+  if (cur != cs.workers.end() && cur->second != reg.boot) {
+    const std::pair<std::uint64_t, std::uint64_t> prior{reg.worker.raw(), cur->second.raw()};
+    cs.retired.insert(prior);
+    for (auto it = cs.owner.begin(); it != cs.owner.end();) {
+      if (it->second != prior) { ++it; continue; }
+      cs.gov->revoke_reservation(ReservationId::from_raw(it->first), cs.clock->now());
+      it = cs.owner.erase(it);
     }
   }
-  close_socket(peer);
+  cs.workers[reg.worker] = reg.boot;
+  // the current epoch lets the worker fence its own messages
+  return Reply{true, reg.worker.raw(), std::to_string(cs.epoch.raw())};
+}
+
+inline void handle_worker(CoordShared& cs, SOCKET peer) {
+  try {
+    Frame f;
+    if (!recv_frame(peer, f)) return;
+    if (f.type != MsgType::REGISTER) { send_error(peer, 0, "expected REGISTER"); return; }
+    auto reg = decode_register(f);
+    if (!reg) { send_error(peer, 0, "malformed register"); return; }
+    const Reply hello = register_worker(cs, *reg);
+    if (!send_ack(peer, hello.id, hello.ok, hello.msg) || !hello.ok) return;
+
+    while (!cs.shutdown.load()) {
+      Frame m;
+      if (!recv_frame(peer, m)) return;
+      Reply r;
+      // A value the typed model rejects (negative power, out-of-order sample, ...) fails the
+      // message, never the coordinator.
+      try {
+        std::lock_guard<std::mutex> lk(cs.mu);
+        r = handle_message(cs, reg->worker, m);
+      } catch (const std::exception& ex) {
+        r = Reply{false, 0, std::string("invalid message: ") + ex.what()};
+      }
+      if (!(r.ok || r.plain ? send_ack(peer, r.id, r.ok, r.msg) : send_error(peer, r.id, r.msg))) return;
+    }
+  } catch (const std::exception&) {
+    // out of memory or the like: this connection ends, the others go on
+  }
 }
 
 inline int coordinator_loop(std::uint16_t port, void (*emit)(const std::string&)) {
   pg_net_init();
-  TestClock clock; FakeBackend backend;
+  SystemClock clock; FakeBackend backend;
   GovernorConfig cfg; cfg.id = GovernorId::allocate(); cfg.node = NodeId::from_raw(1);
   cfg.boot = WorkerBootId::from_raw(1); cfg.epoch = CoordinatorEpoch::from_raw(1);
   Governor gov(clock, backend, cfg);
-  CoordShared cs; cs.gov = &gov; cs.epoch = CoordinatorEpoch::from_raw(1);
+  CoordShared cs; cs.gov = &gov; cs.clock = &clock; cs.epoch = CoordinatorEpoch::from_raw(1);
   TcpListener listener;
   if (!listener.listen("127.0.0.1", port)) { if (emit) emit("LISTEN_FAIL"); return 1; }
   if (emit) emit("READY " + std::to_string(port));
+  struct Peer { SOCKET sock; std::thread thread; std::atomic<bool> done{false}; };
+  std::list<Peer> peers;   // touched by the accept thread only, until it has ended
+  auto reap = [&peers] {
+    for (auto it = peers.begin(); it != peers.end();) {
+      if (!it->done.load()) { ++it; continue; }
+      it->thread.join();
+      close_socket(it->sock);
+      it = peers.erase(it);
+    }
+  };
   // background accept thread
   std::thread accepter([&]() {
     while (!cs.shutdown.load()) {
-      SOCKET peer; if (!listener.accept(peer)) break;
-      std::thread(handle_worker, std::ref(cs), peer).detach();
+      SOCKET peer;
+      if (!listener.accept(peer)) {   // a peer that gave up while waiting is not the end of the service
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      }
+      reap();
+      Peer& p = peers.emplace_back();
+      p.sock = peer;
+      p.thread = std::thread([&cs, &p] {
+        handle_worker(cs, p.sock);
+        ::shutdown(p.sock, SD_BOTH);   // the worker sees the end now
+        p.done.store(true);
+      });
     }
   });
   // control command loop on stdin
   std::string line;
   while (read_line(nullptr, line)) {
+    try {
     if (line.rfind("install_budget ", 0) == 0) {
       unsigned long long id, parent; double hmax, soft;
       if (std::sscanf(line.c_str(), "install_budget %llu %llu %lf %lf", &id, &parent, &hmax, &soft) != 4) { if (emit) emit("BAD install_budget"); continue; }
@@ -306,23 +386,40 @@ inline int coordinator_loop(std::uint16_t port, void (*emit)(const std::string&)
       std::lock_guard<std::mutex> lk(cs.mu); bool ok = gov.install_budget(b); if (emit) emit(ok ? "BUDGET installed" : "BUDGET rejected");
     } else if (line.rfind("set_policy ", 0) == 0) {
       double cap; if (std::sscanf(line.c_str(), "set_policy %lf", &cap) != 1) { if (emit) emit("BAD set_policy"); continue; }
-      PowerPolicy p = PowerPolicy::defaults(); p.device_hard_cap = Watts(cap); p.generation = PolicyGeneration::first();
+      PowerPolicy p = PowerPolicy::defaults(); p.device_hard_cap = Watts(cap); p.generation = gov.current_policy().generation.next();
       std::lock_guard<std::mutex> lk(cs.mu); bool ok = gov.install_policy(p); if (emit) emit(ok ? "POLICY installed" : "POLICY rejected");
     } else if (line.rfind("roll_epoch", 0) == 0) {
-      std::lock_guard<std::mutex> lk(cs.mu); cs.epoch = cs.epoch.next(); if (emit) emit("EPOCH " + std::to_string(cs.epoch.raw()));
+      std::lock_guard<std::mutex> lk(cs.mu); gov.roll_epoch(); cs.epoch = gov.epoch(); if (emit) emit("EPOCH " + std::to_string(cs.epoch.raw()));
     } else if (line.rfind("snapshot", 0) == 0) {
       std::lock_guard<std::mutex> lk(cs.mu); if (emit) emit("SNAPSHOT " + gov.state_digest());
     } else if (line.rfind("save ", 0) == 0) {
       std::string file = line.substr(5); bool ok = gov.save(file); if (emit) emit(ok ? "SAVED" : "SAVE_FAIL");
     } else if (line.rfind("quit", 0) == 0) { break; }
     else { if (emit) emit("unknown control"); }
+    } catch (const std::exception& ex) {
+      if (emit) emit(std::string("BAD control: ") + ex.what());   // a value out of range ends nothing
+    }
   }
   cs.shutdown.store(true);
   listener.close(); if (accepter.joinable()) accepter.join();
+  // The connection threads use what lives in this function.
+  for (Peer& p : peers) { ::shutdown(p.sock, SD_BOTH); ::CancelIoEx(reinterpret_cast<HANDLE>(p.sock), nullptr); }
+  for (Peer& p : peers) { p.thread.join(); close_socket(p.sock); }
   return 0;
 }
 
 inline void default_emit(const std::string& s) { std::printf("%s\n", s.c_str()); std::fflush(stdout); }
+
+// A whole decimal number up to max; ends the program with a message otherwise.
+inline std::uint64_t number_arg(const std::string& name, const std::string& text, std::uint64_t max) {
+  std::uint64_t v = 0;
+  auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+  if (text.empty() || ec != std::errc() || end != text.data() + text.size() || v > max) {
+    default_emit("ERROR " + name + " is not a number up to " + std::to_string(max) + ": " + text);
+    std::exit(2);
+  }
+  return v;
+}
 
 // CLI entry: "run-worker --coordinator HOST:PORT --boot N --node N --worker N"
 int run_worker_main(int argc, char** argv) {
@@ -333,10 +430,10 @@ int run_worker_main(int argc, char** argv) {
   NodeId node = NodeId::from_raw(1);
   for (int i = 1; i < argc - 1; ++i) {
     std::string a = argv[i];
-    if (a == "--coordinator") { std::string v = argv[++i]; auto c = v.find(':'); if (c != std::string::npos) { host = v.substr(0, c); port = static_cast<std::uint16_t>(std::stoi(v.substr(c + 1))); } }
-    else if (a == "--boot") { boot = WorkerBootId::from_raw(std::stoull(argv[++i])); }
-    else if (a == "--node") { node = NodeId::from_raw(std::stoull(argv[++i])); }
-    else if (a == "--worker") { wid = WorkerId::from_raw(std::stoull(argv[++i])); }
+    if (a == "--coordinator") { std::string v = argv[++i]; auto c = v.find(':'); if (c != std::string::npos) { host = v.substr(0, c); port = static_cast<std::uint16_t>(number_arg(a, v.substr(c + 1), 65535)); } }
+    else if (a == "--boot") { boot = WorkerBootId::from_raw(number_arg(a, argv[++i], UINT64_MAX)); }
+    else if (a == "--node") { node = NodeId::from_raw(number_arg(a, argv[++i], UINT64_MAX)); }
+    else if (a == "--worker") { wid = WorkerId::from_raw(number_arg(a, argv[++i], UINT64_MAX)); }
   }
   if (port == 0) { default_emit("ERROR no port"); return 1; }
   SOCKET s = connect_socket(host, port);
@@ -355,7 +452,7 @@ int run_worker_main(int argc, char** argv) {
 int run_coordinator_main(int argc, char** argv) {
   std::uint16_t port = 0;
   for (int i = 1; i < argc - 1; ++i) {
-    if (std::string(argv[i]) == "--port") { port = static_cast<std::uint16_t>(std::stoi(argv[++i])); }
+    if (std::string(argv[i]) == "--port") { port = static_cast<std::uint16_t>(number_arg("--port", argv[++i], 65535)); }
   }
   if (port == 0) { default_emit("ERROR no port"); return 1; }
   return coordinator_loop(port, default_emit);

@@ -14,7 +14,7 @@ int main() {
   WorkloadPowerClass classes[] = {WorkloadPowerClass::LATENCY_CRITICAL, WorkloadPowerClass::THROUGHPUT,
     WorkloadPowerClass::BATCH, WorkloadPowerClass::BACKGROUND, WorkloadPowerClass::ENERGY_OPTIMIZED};
   for (int i=0;i<5;i++){
-    Decision d = gov.decide_for(BudgetId::from_raw(2), WorkloadId::from_raw(1), classes[i], Watts(200), Joules(0), 1.0, clk.now());
+    Decision d = gov.decide_for(BudgetId(), WorkloadId::from_raw(1), classes[i], Watts(200), Joules(0), 1.0, clk.now());
     std::printf("class %s request 200 W -> %s\n", names[i], std::string(to_string(d.verdict)).c_str());
   }
   return 0;

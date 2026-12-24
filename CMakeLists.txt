@@ -50,6 +50,7 @@ if(PG_ENABLE_CUDA
     set(PG_HAS_CUDA ON)
     add_library(powergovernor_cuda STATIC ${PG_CUDA_SOURCES})
     add_library(PowerGovernor::cuda_backend ALIAS powergovernor_cuda)
+    set_target_properties(powergovernor_cuda PROPERTIES EXPORT_NAME cuda_backend)
     target_include_directories(powergovernor_cuda PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -80,6 +81,9 @@ if(PG_BUILD_TESTS)
   add_executable(powergovernor_tests ${PG_TEST_SOURCES})
   pg_target_warnings(powergovernor_tests)
   target_link_libraries(powergovernor_tests PRIVATE PowerGovernor::powergovernor)
+  if(PG_BUILD_CLI)
+    add_dependencies(powergovernor_tests powergovernor_cli)   # its processes are part of the tests
+  endif()
   if(PG_HAS_CUDA)
     target_link_libraries(powergovernor_tests PRIVATE PowerGovernor::cuda_backend)
   endif()
@@ -89,6 +93,10 @@ if(PG_BUILD_TESTS)
     target_link_libraries(powergovernor_tests PRIVATE ws2_32)
   endif()
   add_test(NAME powergovernor_tests COMMAND powergovernor_tests)
+  add_test(NAME powergovernor_downstream
+    COMMAND ${CMAKE_COMMAND} -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DPREFIX=${CMAKE_CURRENT_BINARY_DIR}/downstream-prefix -DCONFIG=$<CONFIG> -DGENERATOR=${CMAKE_GENERATOR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_downstream.cmake)
 endif()
 
 # ---------------------------------------------------------------------------

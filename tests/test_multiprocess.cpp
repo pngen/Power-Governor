@@ -52,7 +52,7 @@ void kill(Proc& p) { if (p.h != INVALID_HANDLE_VALUE) { TerminateProcess(p.h, 1)
 
 TEST(distributed_proof_stale_authority_rejected) {
   const std::string cli = self_dir() + "\\powergovernor.exe";
-  const std::uint16_t port = 25117;
+  const std::uint16_t port = static_cast<std::uint16_t>(20000 + GetCurrentProcessId() * 37 % 20000);
 
   Proc coord = spawn(cli, "run-coordinator --port " + std::to_string(port));
   CHECK(coord.h != INVALID_HANDLE_VALUE);

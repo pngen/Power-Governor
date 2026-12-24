@@ -51,6 +51,8 @@ struct ThermalThresholds {
   Celsius recovery_margin{5.0};  // must drop this far below hot_max to begin recovery
   double constrained_reduction = 0.60;  // fraction of budget permitted while constrained
   int constrained_confirm_count = 2;    // consecutive hot samples before declaring constrained
+
+  bool operator==(const ThermalThresholds&) const noexcept = default;
 };
 
 // A thermal observation snapshot (what a backend reports), independent of classification.
@@ -71,6 +73,8 @@ class ThermalGovernor {
       : thresholds_(t), domain_(domain) {}
 
   const ThermalThresholds& thresholds() const noexcept { return thresholds_; }
+  // A new policy judges the next sample; the state reached so far stays.
+  void set_thresholds(const ThermalThresholds& t) noexcept { thresholds_ = t; }
   ThermalState state() const noexcept { return state_; }
   ThermalGeneration generation() const noexcept { return generation_; }
   ThermalDomainId domain() const noexcept { return domain_; }
@@ -89,6 +93,8 @@ class ThermalGovernor {
         if (++need_confirm_ >= thresholds_.constrained_confirm_count) {
           state_ = ThermalState::THERMALLY_CONSTRAINED;
           need_confirm_ = 0;
+        } else if (state_ != ThermalState::RECOVERING) {
+          state_ = ThermalState::HOT;   // not confirmed yet, but no longer what it was
         }
       } else {
         state_ = ThermalState::THERMALLY_CONSTRAINED;

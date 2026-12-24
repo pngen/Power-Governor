@@ -44,8 +44,8 @@ extern "C" bool pg_rtx_probe(std::int32_t n_elems, pg::CudaProbeResult* out) {
   const cudaUUID_t uuid = prop.uuid;
   out->uuid_low = 0;
   out->uuid_high = 0;
-  for (int i = 0; i < 8; ++i) out->uuid_low = (out->uuid_low << 8) | uuid.bytes[i];
-  for (int i = 8; i < 16; ++i) out->uuid_high = (out->uuid_high << 8) | uuid.bytes[i];
+  for (int i = 0; i < 8; ++i) out->uuid_low = (out->uuid_low << 8) | static_cast<unsigned char>(uuid.bytes[i]);
+  for (int i = 8; i < 16; ++i) out->uuid_high = (out->uuid_high << 8) | static_cast<unsigned char>(uuid.bytes[i]);
 
   const float a = 1.5f;
   const std::int32_t n = n_elems;
@@ -54,38 +54,44 @@ extern "C" bool pg_rtx_probe(std::int32_t n_elems, pg::CudaProbeResult* out) {
   if (cudaMalloc(&x_d, static_cast<std::size_t>(n) * sizeof(float)) != cudaSuccess) return false;
   if (cudaMalloc(&y_d, static_cast<std::size_t>(n) * sizeof(float)) != cudaSuccess) { cudaFree(x_d); return false; }
   std::vector<float> x(n), y(n), yref(n);
-  for (std::int32_t i = 0; i < n; ++i) { x[i] = 0.0001f * static_cast<float>(i % 97); y[i] = 0.25f; }
+  for (std::int32_t i = 0; i < n; ++i) { x[i] = 0.0001f * static_cast<float>(i % 97 + 1); y[i] = 0.25f; }
   for (std::int32_t i = 0; i < n; ++i) yref[i] = a * x[i] + y[i];
 
-  cudaEvent_t t0, t1;
-  cudaEventCreate(&t0);
-  cudaEventCreate(&t1);
-
-  cudaMemcpy(x_d, x.data(), static_cast<std::size_t>(n) * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(y_d, y.data(), static_cast<std::size_t>(n) * sizeof(float), cudaMemcpyHostToDevice);
+  // Every step has to succeed; the first that does not ends the proof.
+  bool good = true;
+  auto step = [&good](cudaError_t e) { good = good && e == cudaSuccess; return good; };
+  const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  step(cudaEventCreate(&t0));
+  step(cudaEventCreate(&t1));
+  step(cudaMemcpy(x_d, x.data(), bytes, cudaMemcpyHostToDevice));
+  step(cudaMemcpy(y_d, y.data(), bytes, cudaMemcpyHostToDevice));
 
   const int threads = 256;
   const int blocks = (n + threads - 1) / threads;
-  cudaEventRecord(t0);
-  pg_saxpy<<<blocks, threads>>>(y_d, x_d, a, n);
-  cudaEventRecord(t1);
-  cudaDeviceSynchronize();
-
+  if (good) {
+    step(cudaEventRecord(t0));
+    pg_saxpy<<<blocks, threads>>>(y_d, x_d, a, n);
+    step(cudaGetLastError());
+    step(cudaEventRecord(t1));
+    step(cudaDeviceSynchronize());
+  }
   float elapsed_ms = 0.0f;
-  cudaEventElapsedTime(&elapsed_ms, t0, t1);
+  if (good) step(cudaEventElapsedTime(&elapsed_ms, t0, t1));
   out->elapsed_seconds = static_cast<double>(elapsed_ms) / 1000.0;
 
   std::vector<float> yh(n);
-  cudaMemcpy(yh.data(), y_d, static_cast<std::size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost);
+  if (good) step(cudaMemcpy(yh.data(), y_d, bytes, cudaMemcpyDeviceToHost));
 
-  bool verified = true;
-  for (std::int32_t i = 0; i < n; ++i) { if (std::fabs(yh[i] - yref[i]) > 1e-4f) { verified = false; break; } }
+  bool verified = good;
+  for (std::int32_t i = 0; verified && i < n; ++i) verified = std::fabs(yh[i] - yref[i]) <= 1e-5f;   // NaN is no match
+
+  if (t0) cudaEventDestroy(t0);
+  if (t1) cudaEventDestroy(t1);
+  step(cudaFree(x_d));
+  step(cudaFree(y_d));
   out->verified = verified;
-
-  cudaEventDestroy(t0);
-  cudaEventDestroy(t1);
-  cudaFree(x_d);
-  cudaFree(y_d);
+  if (!good) return false;
   out->ok = true;
   return true;
 }

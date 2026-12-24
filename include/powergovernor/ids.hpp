@@ -31,6 +31,12 @@ class StrongId {
   static StrongId from_raw(std::uint64_t v) noexcept { return StrongId(v); }
   static StrongId allocate() noexcept { return StrongId(next_.fetch_add(1, std::memory_order_relaxed)); }
 
+  // Recovery only: ids up to v are taken, allocate() must not hand them out again.
+  static void advance_past(std::uint64_t v) noexcept {
+    std::uint64_t cur = next_.load(std::memory_order_relaxed);
+    while (cur <= v && !next_.compare_exchange_weak(cur, v + 1, std::memory_order_relaxed)) {}
+  }
+
   bool is_valid() const noexcept { return value_ != 0; }
   std::uint64_t raw() const noexcept { return value_; }
 

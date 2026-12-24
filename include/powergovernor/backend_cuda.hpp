@@ -57,6 +57,8 @@ class NvidiaCudaBackend final : public ControlBackend {
   int compute_minor_ = 0;
   std::uint64_t device_pointer_ = 0;
   std::optional<Watts> applied_limit_;
+  std::optional<unsigned int> original_limit_mw_;   // before this backend changed it
+  void* nvml_device_ = nullptr;                     // the same device CUDA calls 0
 };
 
 }  // namespace pg

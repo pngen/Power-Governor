@@ -84,12 +84,16 @@ class PowerWindow {
       throw std::invalid_argument("pg::PowerWindow::record: out-of-order timestamp");
     }
     samples_.push_back(Sample{t, p});
-    if (p.value() > peak_.value()) peak_ = p;
     trim(t);
   }
 
   std::size_t size() const noexcept { return samples_.size(); }
-  Watts peak() const noexcept { return peak_; }
+  // Highest power among the retained samples.
+  Watts peak() const noexcept {
+    Watts best(0.0);
+    for (const Sample& s : samples_) if (s.p > best) best = s.p;
+    return best;
+  }
   Duration capacity() const noexcept { return capacity_; }
 
   // Average power over the time span of the retained samples (trapezoidal integration).
@@ -116,7 +120,7 @@ class PowerWindow {
     return Joules(acc);
   }
 
-  void clear() noexcept { samples_.clear(); peak_ = Watts(0.0); }
+  void clear() noexcept { samples_.clear(); }
 
  private:
   struct Sample { Timestamp t; Watts p; };
@@ -127,7 +131,6 @@ class PowerWindow {
   }
   Duration capacity_;
   std::deque<Sample> samples_;
-  Watts peak_{0.0};
 };
 
 // Energy budget over a window (e.g. joules per request class, per batch, per workload).
@@ -172,6 +175,16 @@ class EnergyWindowAccount {
     if (!can_consume(j, now)) return false;
     consumed_ = Joules::clamped(consumed_.value() + j.value());
     return true;
+  }
+
+  // Energy that was used, whether or not it fits: a measurement cannot be refused.
+  void record(Joules j, Timestamp now) {
+    if (!started_ || now.elapsed_since(window_start_) >= cfg_.window) {
+      window_start_ = now;
+      started_ = true;
+      consumed_ = Joules(0.0);
+    }
+    consumed_ = Joules::clamped(consumed_.value() + j.value());
   }
 
   Joules consumed(Timestamp now) const {

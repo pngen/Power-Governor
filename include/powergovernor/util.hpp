@@ -5,8 +5,11 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace pg {
@@ -46,8 +49,8 @@ inline std::string json_escape(std::string_view s) {
   out.reserve(s.size() + 8);
   for (char c : s) {
     switch (c) {
-      case '"': out += "\""; break;
-      case '\\': out += "\\"; break;
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
       case '\n': out += "\\n"; break;
       case '\r': out += "\\r"; break;
       case '\t': out += "\\t"; break;
@@ -85,7 +88,8 @@ class JsonWriter {
 
   template <class T>
   void value(const T& v) {
-    comma();
+    if (value_pending_) value_pending_ = false;
+    else comma();
     append_value(v);
   }
 
@@ -115,7 +119,7 @@ class JsonWriter {
   }
 
   void open(char c) { buf_ += c; first_ = true; value_pending_ = false; }
-  void close(char c) { buf_ += c; value_pending_ = false; }
+  void close(char c) { buf_ += c; first_ = false; value_pending_ = false; }
 
   void append_string(const std::string& s) {
     buf_ += '"'; buf_ += json_escape(s); buf_ += '"';

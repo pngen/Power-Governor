@@ -7,6 +7,8 @@
 // authority (epoch, boot, generation) is rejected deterministically at every step.
 #pragma once
 #include <algorithm>
+#include <cmath>
+#include <deque>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -116,9 +118,45 @@ class ReservationManager {
   }
   // Restore a persisted reservation (rejects duplicate id).
   bool restore(const Reservation& r) {
-    if (map_.count(r.id)) return false;
-    map_.emplace(r.id, r);
+    if (!map_.emplace(r.id, r).second) return false;
+    if (settled(r)) settled_.push_back(r.id);
     return true;
+  }
+
+  // Ends reservations that were not activated within their validity and returns the capacity they
+  // held: nobody else would. Returns their ids, ordered.
+  std::vector<ReservationId> reclaim_expired(BudgetManager& budgets, Timestamp now) {
+    std::vector<ReservationId> ended;
+    for (auto& [id, r] : map_) {
+      const bool waiting = r.state != ReservationState::ACTIVE && r.state != ReservationState::RELEASED &&
+                           r.state != ReservationState::EXPIRED;
+      const bool ends = waiting && expired(r, now);
+      if (ends) r.state = ReservationState::EXPIRED;
+      if (!ends && !holds_expired_capacity(r)) continue;
+      if (r.reserved_power.is_positive()) {
+        if (!budgets.has(r.budget) ||
+            !budgets.release(r.budget, r.reserved_power, id, budgets.get(r.budget).generation)) continue;
+        r.reserved_power = Watts(0.0);
+        r.released_at = now;
+      }
+      ended.push_back(id);
+      settled_.push_back(id);
+    }
+    std::sort(ended.begin(), ended.end());
+    return ended;
+  }
+
+  // Forgets the oldest reservations that are over, beyond the most recent kSettledKept: otherwise
+  // the state grows until it can no longer be stored. Returns the forgotten ids.
+  static constexpr std::size_t kSettledKept = 1024;
+  std::vector<ReservationId> forget_settled() {
+    std::vector<ReservationId> gone;
+    while (settled_.size() > kSettledKept) {
+      gone.push_back(settled_.front());
+      map_.erase(settled_.front());
+      settled_.pop_front();
+    }
+    return gone;
   }
 
   std::size_t active_count() const noexcept {
@@ -162,8 +200,14 @@ class ReservationManager {
   }
 
  private:
+  static bool settled(const Reservation& r) noexcept {
+    return r.state == ReservationState::RELEASED ||
+           (r.state == ReservationState::EXPIRED && !r.reserved_power.is_positive());
+  }
+  static Result unknown() { return Result{false, "unknown reservation", ReservationId()}; }
 
   std::unordered_map<ReservationId, Reservation> map_;
+  std::deque<ReservationId> settled_;   // over, oldest first
 };
 
 inline ReservationManager::Result ReservationManager::plan(
@@ -194,6 +238,7 @@ inline ReservationManager::Result ReservationManager::plan(
 }
 
 inline ReservationManager::Result ReservationManager::validate(ReservationId id, PolicyGeneration policy_gen) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state != ReservationState::PLANNED) return Result{false, "reservation not in PLANNED"}; 
   if (r.policy_generation != policy_gen) return Result{false, "policy generation mismatch"};
@@ -203,11 +248,16 @@ inline ReservationManager::Result ReservationManager::validate(ReservationId id,
 
 inline ReservationManager::Result ReservationManager::reserve(
     ReservationId id, BudgetManager& budgets, BudgetGeneration budget_gen, Timestamp now) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state != ReservationState::VALIDATED && r.state != ReservationState::PLANNED) {
     return Result{false, "reservation not reservable (already reserved/active/released)"};
   }
-  if (expired(r, now)) { r.state = ReservationState::EXPIRED; return Result{false, "reservation expired"}; }
+  if (expired(r, now)) {
+    r.state = ReservationState::EXPIRED;
+    settled_.push_back(id);   // held nothing yet
+    return Result{false, "reservation expired"};
+  }
   const bool ok = budgets.reserve(r.budget, r.requested_power, id, budget_gen);
   if (!ok) return Result{false, "budget reserve failed (capacity/generation/authority)"};
   r.budget_generation = budget_gen;
@@ -217,6 +267,7 @@ inline ReservationManager::Result ReservationManager::reserve(
 }
 
 inline ReservationManager::Result ReservationManager::admit(ReservationId id, Timestamp now) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state != ReservationState::RESERVED) return Result{false, "reservation not RESERVED"};
   if (expired(r, now)) { r.state = ReservationState::EXPIRED; return Result{false, "reservation expired"}; }
@@ -226,6 +277,7 @@ inline ReservationManager::Result ReservationManager::admit(ReservationId id, Ti
 
 inline ReservationManager::Result ReservationManager::activate(
     ReservationId id, BudgetManager& budgets, BudgetGeneration budget_gen, Timestamp now) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state != ReservationState::ADMITTED && r.state != ReservationState::RESERVED) {
     return Result{false, "stale activation: reservation not admitted"};
@@ -244,6 +296,7 @@ inline ReservationManager::Result ReservationManager::activate(
 
 inline ReservationManager::Result ReservationManager::account_energy(
     ReservationId id, Joules energy, EnergyProvenance provenance, Timestamp now) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state != ReservationState::ACTIVE) return Result{false, "energy only accounted for ACTIVE"};
   if (energy.value() < 0.0 || !std::isfinite(energy.value())) {
@@ -256,6 +309,7 @@ inline ReservationManager::Result ReservationManager::account_energy(
 
 inline ReservationManager::Result ReservationManager::release(
     ReservationId id, BudgetManager& budgets, BudgetGeneration budget_gen, Timestamp now) {
+  if (!exists(id)) return unknown();
   Reservation& r = mutable_get(id);
   if (r.state == ReservationState::RELEASED) return Result{false, "double release"};
   // An expired reservation that still holds capacity is released to return it.
@@ -265,15 +319,19 @@ inline ReservationManager::Result ReservationManager::release(
     return Result{false, "release with unknown budget generation"};
   }
   // Return exactly the capacity this reservation holds: its usage once active, its reservation
-  // otherwise (nothing before reserve()).
-  const bool released = (r.state == ReservationState::ACTIVE)
-      ? budgets.deactivate(r.budget, r.reserved_power, id, budget_gen)
-      : budgets.release(r.budget, r.reserved_power, id, budget_gen);
+  // otherwise. Before reserve() it holds nothing, and no budget has to agree.
+  bool released = true;
+  if (r.reserved_power.is_positive()) {
+    released = r.state == ReservationState::ACTIVE
+        ? budgets.deactivate(r.budget, r.reserved_power, id, budget_gen)
+        : budgets.release(r.budget, r.reserved_power, id, budget_gen);
+  }
   if (!released) {
     return Result{false, "budget release failed (over-release/stale generation)"};
   }
   r.state = ReservationState::RELEASED;
   r.released_at = now;
+  settled_.push_back(id);
   return Result{true, "released"};
 }
 

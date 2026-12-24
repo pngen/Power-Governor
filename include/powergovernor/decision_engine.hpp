@@ -5,7 +5,11 @@
 // the evidence provenance, and what would have to change for a different decision. Decisions
 // produce a deterministic text explanation, a deterministic JSON document, and a stable digest.
 #pragma once
+#include <algorithm>
+#include <cmath>
+#include <map>
 #include <optional>
+#include <tuple>
 #include <string>
 #include <vector>
 #include <limits>
@@ -89,7 +93,9 @@ struct DecisionInput {
 
   PerformanceState requested_perf = PerformanceState::BALANCED;
 
+  WorkloadId workload;
   std::optional<BudgetId> budget_applied;
+  std::optional<BudgetId> budget_unknown;   // asked for, but not installed
   std::vector<BudgetId> parent_budgets;
   std::size_t active_reservations = 0;
 };
@@ -143,7 +149,7 @@ class DecisionEngine {
 
   DecisionGeneration generation() const noexcept { return gen_; }
   std::optional<DecisionVerdict> last_verdict() const noexcept { return last_ ? std::optional<DecisionVerdict>(last_->verdict) : std::nullopt; }
-  void reset_hysteresis() noexcept { last_.reset(); }
+  void reset_hysteresis() noexcept { last_.reset(); held_.clear(); }
 
  private:
   Decision make_verdict(const DecisionInput& in, Timestamp now, DecisionVerdict verdict,
@@ -151,11 +157,17 @@ class DecisionEngine {
                         std::optional<Watts> limit, const std::string& binding_kind);
   void fill_explanation(const DecisionInput& in, DecisionExplanation& ex,
                         const std::vector<std::string>& reasons) const;
-  std::string build_json(const Decision& d) const;
-  void persist_hysteresis(DecisionVerdict v, Timestamp now) noexcept { last_ = Last{v, now}; }
+  // Without identity the document depends on the inputs alone; the digest is taken from that one.
+  std::string build_json(const Decision& d, bool with_identity) const;
 
-  struct Last { DecisionVerdict verdict; Timestamp at; };
+  struct Last { DecisionVerdict verdict; Timestamp at; std::optional<Watts> limit; std::string binding_kind; };
   std::optional<Last> last_;
+  // What restricts one workload says nothing about another one.
+  using Subject = std::tuple<std::uint64_t, std::uint64_t, WorkloadPowerClass>;
+  static Subject subject_of(const DecisionInput& in) {
+    return {in.budget_applied ? in.budget_applied->raw() : 0, in.workload.raw(), in.power_class};
+  }
+  std::map<Subject, Last> held_;
   DecisionGeneration gen_;
 };
 
@@ -173,6 +185,11 @@ inline Decision DecisionEngine::evaluate(const DecisionInput& in, Timestamp now)
     if (!in.policy_current) reasons.push_back("policy generation is not current");
     verdict = DecisionVerdict::REVALIDATION_REQUIRED;
     return make_verdict(in, now, verdict, reasons, std::nullopt, "freshness");
+  }
+
+  if (in.budget_unknown) {
+    reasons.push_back("budget " + in.budget_unknown->to_string() + " is not installed");
+    return make_verdict(in, now, DecisionVerdict::REJECT, reasons, std::nullopt, "budget");
   }
 
   const bool thermal_known = in.thermal_known;
@@ -194,6 +211,7 @@ inline Decision DecisionEngine::evaluate(const DecisionInput& in, Timestamp now)
   consider(in.hardware_cap, "device_hard_cap");
   consider(in.budget_available, "budget");
   consider(in.thermal_ceiling, "thermal");
+  consider(in.rule.max_power_share, "class_share");
 
   const double requested = in.requested_power.value();
   const double ceiling = limit ? limit->value() : std::numeric_limits<double>::infinity();
@@ -204,6 +222,16 @@ inline Decision DecisionEngine::evaluate(const DecisionInput& in, Timestamp now)
     if (constrained) { reasons.push_back("device is thermally constrained"); verdict = DecisionVerdict::DEFER; }
     else { verdict = DecisionVerdict::REJECT; }
     return make_verdict(in, now, verdict, reasons, limit, binding_kind);
+  }
+
+  // --- 3b. Energy window: neither a limit nor a burst makes room in it -----
+  if (in.policy.energy_window.enforce && in.policy.energy_window.budget.is_positive()) {
+    const double remaining = in.policy.energy_window.budget.value() - in.energy_window_used.value();
+    const double needed = std::max(in.requested_energy.value(), requested * std::max(in.requested_duration_s, 0.0));
+    if (remaining <= 1e-9 || needed > remaining + 1e-9) {
+      reasons.push_back("energy window would be exceeded");
+      return make_verdict(in, now, DecisionVerdict::THROTTLE, reasons, limit, "energy_window");
+    }
   }
 
   // --- 4. Requested exceeds hard ceiling ----------------------------------
@@ -240,7 +268,7 @@ inline Decision DecisionEngine::evaluate(const DecisionInput& in, Timestamp now)
 
   // --- 6. Soft target / burst ---------------------------------------------
   if (in.soft_target && requested > in.soft_target->value()) {
-    if (in.burst_available && requested <= ceiling) {
+    if (in.burst_available && in.rule.burst_eligible && requested <= ceiling) {
       verdict = DecisionVerdict::ALLOW;
       reasons.push_back("burst budget covers temporary over-soft-target demand");
     } else {
@@ -252,31 +280,23 @@ inline Decision DecisionEngine::evaluate(const DecisionInput& in, Timestamp now)
     return make_verdict(in, now, verdict, reasons, limit, binding_kind);
   }
 
-  // --- 7. Energy window ----------------------------------------------------
-  if (in.policy.energy_window.enforce && in.policy.energy_window.budget.is_positive()) {
-    const double remaining = in.policy.energy_window.budget.value() - in.energy_window_used.value();
-    if (in.requested_energy.value() > remaining + 1e-9) {
-      verdict = DecisionVerdict::THROTTLE;
-      reasons.push_back("energy window would be exceeded");
-      return make_verdict(in, now, verdict, reasons, limit, binding_kind);
-    }
-  }
-
   // --- 8. Default allow ----------------------------------------------------
   verdict = DecisionVerdict::ALLOW;
   if (hot) { reasons.push_back("hot but within hard ceiling; monitoring closely"); }
   if (in.hardware_throttled) { reasons.push_back("hardware is already throttled"); }
 
   // --- 9. Hysteresis stability --------------------------------------------
-  if (last_ && last_->verdict != DecisionVerdict::ALLOW &&
-      now.elapsed_since(last_->at) < in.policy.min_stable_duration) {
-    // Do not oscillate back to ALLOW too quickly after a throttle.
-    const Duration dt = now.elapsed_since(last_->at);
-    reasons.push_back("hysteresis holding previous restrictive verdict for " + dt.to_string());
-    verdict = last_->verdict;
-    if (verdict == DecisionVerdict::ALLOW_WITH_LIMIT && limit == std::nullopt) {
-      limit = in.soft_target;
-      binding_kind = "soft_target";
+  if (auto it = held_.find(subject_of(in)); it != held_.end()) {
+    const Last held = it->second;
+    if (now >= held.at && now.elapsed_since(held.at) < in.policy.min_stable_duration) {
+      // Do not oscillate back to ALLOW too quickly after a throttle. The hold ends a stable duration
+      // after the constraint was last found, however often the question is asked meanwhile.
+      const Duration dt = now.elapsed_since(held.at);
+      reasons.push_back("hysteresis holding previous restrictive verdict for " + dt.to_string());
+      if (held.limit && (!limit || *held.limit < *limit)) { limit = held.limit; binding_kind = held.binding_kind; }
+      Decision d = make_verdict(in, now, held.verdict, reasons, limit, binding_kind);
+      held_[subject_of(in)] = held;
+      return d;
     }
   }
 
@@ -314,6 +334,10 @@ inline void DecisionEngine::fill_explanation(const DecisionInput& in, DecisionEx
     change = "reduce temperature and allow thermal recovery to raise the ceiling";
   } else if (ex.binding_kind == "soft_target") {
     change = "raise the soft target or grant burst capacity to allow more";
+  } else if (ex.binding_kind == "energy_window") {
+    change = "wait for the energy window to elapse or raise its budget";
+  } else if (ex.binding_kind == "class_share") {
+    change = "raise the maximum power share of the workload class to allow more";
   } else if (ex.binding_kind == "freshness") {
     change = "ingest fresh telemetry and re-evaluate";
   } else {
@@ -329,7 +353,8 @@ inline Decision DecisionEngine::make_verdict(const DecisionInput& in, Timestamp 
                                              const std::string& binding_kind) {
   Decision d;
   d.id = DecisionId::allocate();
-  d.generation = gen_.next();
+  gen_ = gen_.next();
+  d.generation = gen_;
   d.now = now;
   d.verdict = verdict;
   d.reasons = reasons;
@@ -353,17 +378,27 @@ inline Decision DecisionEngine::make_verdict(const DecisionInput& in, Timestamp 
   d.explanation.binding_limit = limit;
   d.explanation.binding_kind = binding_kind;
   fill_explanation(in, d.explanation, reasons);
-  d.json = build_json(d);
-  d.digest = digest_hex(d.json);
-  persist_hysteresis(verdict, now);
+  d.json = build_json(d, true);
+  d.digest = digest_hex(build_json(d, false));
+  last_ = Last{verdict, now, limit, binding_kind};
+  if (verdict == DecisionVerdict::ALLOW) held_.erase(subject_of(in));
+  else held_[subject_of(in)] = *last_;
+  if (held_.size() > 4096) {
+    for (auto it = held_.begin(); it != held_.end();) {
+      if (now.elapsed_since(it->second.at) >= in.policy.min_stable_duration) it = held_.erase(it);
+      else ++it;
+    }
+  }
   return d;
 }
 
-inline std::string DecisionEngine::build_json(const Decision& d) const {
+inline std::string DecisionEngine::build_json(const Decision& d, bool with_identity) const {
   JsonWriter w;
   w.begin_object();
-  w.raw_key("id"); w.raw_value("\"" + d.id.to_string() + "\"");
-  w.raw_key("generation"); w.raw_value(d.generation.to_string());
+  if (with_identity) {
+    w.raw_key("id"); w.raw_value("\"" + d.id.to_string() + "\"");
+    w.raw_key("generation"); w.raw_value(d.generation.to_string());
+  }
   w.raw_key("verdict"); w.raw_value("\"" + std::string(to_string(d.verdict)) + "\"");
   w.raw_key("effective_state"); w.raw_value("\"" + std::string(to_string(d.effective_state)) + "\"");
   if (d.recommended_limit) {

@@ -7,6 +7,7 @@
 // unknown types, invalid enums, and unsupported protocol versions. Authority fencing (epoch, boot,
 // generation) is carried per message so the recipient can reject stale messages deterministically.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -68,7 +69,10 @@ class WireWriter {
     u32(static_cast<std::uint32_t>(s.size()));
     buf_.insert(buf_.end(), s.begin(), s.end());
   }
-  void f32(double v) { i64(static_cast<std::int64_t>(v * 1000.0)); }  // 3 decimals fixed
+  void f32(double v) {  // 3 decimals fixed
+    if (!(std::fabs(v) < 9.0e15)) throw std::overflow_error("pg wire: quantity out of range");
+    i64(std::llround(v * 1000.0));
+  }
   const std::vector<std::uint8_t>& data() const noexcept { return buf_; }
   std::size_t size() const noexcept { return buf_.size(); }
   std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -153,7 +157,7 @@ inline FrameResult deserialize_frame(const std::uint8_t* data, std::size_t n) {
   const std::size_t total = HEADER_SIZE + static_cast<std::size_t>(len) + TRAILER_SIZE;
   if (n < total) { r.error = "truncated payload"; return r; }
   const std::uint8_t* payload = data + HEADER_SIZE;
-  const std::uint32_t stored_crc = *reinterpret_cast<const std::uint32_t*>(data + HEADER_SIZE + len);
+  std::uint32_t stored_crc = 0; std::memcpy(&stored_crc, data + HEADER_SIZE + len, sizeof(stored_crc));
   const std::uint32_t calc_crc = crc32(data, HEADER_SIZE + len);
   if (stored_crc != calc_crc) { r.error = "crc mismatch"; return r; }
   r.ok = true;
@@ -248,6 +252,7 @@ inline std::optional<PowerObsMsg> decode_power_obs(const Frame& f) {
   if (!r.bool_(m.has_util) || !r.u16(m.utilization_bp)) return std::nullopt;
   if (!r.bool_(m.has_energy) || !r.i64(m.energy_mj)) return std::nullopt;
   if (!r.bool_(m.throttled) || !r.u8(m.provenance)) return std::nullopt;
+  if (m.provenance > 4) return std::nullopt;  // invalid EnergyProvenance enum
   if (!r.str(m.source)) return std::nullopt;
   if (!r.at_end()) return std::nullopt;
   return m;

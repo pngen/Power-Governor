@@ -86,12 +86,13 @@ struct TcpListener {
     if (!pg_net_init()) return false;
     sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) return false;
+    // SO_REUSEADDR would let a second coordinator share the port on Windows.
     int one = 1;
-    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    ::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = inet_addr(host.c_str());
+    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { ::closesocket(sock); sock = INVALID_SOCKET; return false; }
     if (::bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) { ::closesocket(sock); sock = INVALID_SOCKET; return false; }
     if (::listen(sock, 16) == SOCKET_ERROR) { ::closesocket(sock); sock = INVALID_SOCKET; return false; }
     return true;
@@ -107,7 +108,7 @@ inline SOCKET connect_socket(const std::string& host, std::uint16_t port) {
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  addr.sin_addr.s_addr = inet_addr(host.c_str());
+  if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { ::closesocket(s); return INVALID_SOCKET; }
   if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) { ::closesocket(s); return INVALID_SOCKET; }
   return s;
 }

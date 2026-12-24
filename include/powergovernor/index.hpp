@@ -4,6 +4,7 @@
 // full scan of every reservation. Lookups by BudgetId, WorkloadId, and ReservationState are
 // maintained incrementally.
 #pragma once
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include "ids.hpp"
@@ -41,6 +42,10 @@ class ReservationIndex {
   std::vector<ReservationId> by_budget(BudgetId b) const { return lookup(by_budget_, b); }
   std::vector<ReservationId> by_workload(WorkloadId w) const { return lookup(by_workload_, w); }
   std::vector<ReservationId> by_state(ReservationState s) const { return lookup(by_state_, s); }
+  std::optional<ReservationState> state_of(ReservationId id) const {
+    auto it = members_.find(id);
+    return it == members_.end() ? std::nullopt : std::optional<ReservationState>(it->second.state);
+  }
   std::size_t size() const noexcept { return members_.size(); }
   bool contains(ReservationId id) const noexcept { return members_.count(id) != 0; }
 

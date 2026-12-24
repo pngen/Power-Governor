@@ -6,7 +6,10 @@
 // decoder additionally rejects duplicate ids, invalid enums/generations, and impossible budget
 // hierarchies. Writes are atomic: the bytes are flushed to a temporary file and then swapped in.
 #pragma once
+#include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -23,12 +26,18 @@
 #  define NOMINMAX
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  include <io.h>
+#else
+#  include <unistd.h>
 #endif
 
 namespace pg {
 
 constexpr std::uint32_t PERSIST_MAGIC = 0x53504750u;  // 'PGPS' as 32-bit LE
-constexpr std::uint32_t PERSIST_SCHEMA = 1;
+// 2 adds the complete policy, provenance, domains and reservation details behind the record of 1,
+// which is still read.
+constexpr std::uint32_t PERSIST_SCHEMA = 2;
+constexpr std::uint32_t PERSIST_SCHEMA_MIN = 1;
 constexpr std::size_t PERSIST_MAX = 256u * 1024u * 1024u;  // 256 MiB
 
 // ---- Generic little-endian binary writer --------------------------------
@@ -46,7 +55,14 @@ class BinWriter {
     u32(static_cast<std::uint32_t>(s.size()));
     buf_.insert(buf_.end(), s.begin(), s.end());
   }
-  void f64(double v) { i64(static_cast<std::int64_t>(v * 1000.0)); }
+  void f64(double v) {   // fixed point, 3 decimals
+    if (!(std::fabs(v) < 9.0e15)) throw std::overflow_error("pg persist: quantity out of range");
+    i64(std::llround(v * 1000.0));
+  }
+  void real(double v) {  // exact
+    if (!std::isfinite(v)) throw std::invalid_argument("pg persist: NaN/Inf");
+    std::uint64_t bits; std::memcpy(&bits, &v, sizeof(bits)); u64(bits);
+  }
   const std::vector<std::uint8_t>& buffer() const noexcept { return buf_; }
   std::size_t size() const noexcept { return buf_.size(); }
   std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -74,6 +90,7 @@ class BinReader {
     pos_ += len; return true;
   }
   bool f64(double& v) { std::int64_t x; if (!i64(x)) return false; v = static_cast<double>(x) / 1000.0; return true; }
+  bool real(double& v) { std::uint64_t bits; if (!u64(bits)) return false; std::memcpy(&v, &bits, sizeof(v)); return std::isfinite(v); }
   bool bytes(std::vector<std::uint8_t>& b) {
     std::uint32_t len; if (!u32(len)) return false;
     if (len > n_ - pos_) return false;
@@ -123,11 +140,11 @@ inline EnvelopeResult decode_envelope(const std::uint8_t* data, std::size_t n) {
   std::uint32_t magic, schema, len;
   if (!br.u32(magic) || !br.u32(schema) || !br.u32(len)) { r.error = "malformed header"; return r; }
   if (magic != PERSIST_MAGIC) { r.error = "bad persistence magic"; return r; }
-  if (schema != PERSIST_SCHEMA) { r.error = "unsupported schema version"; return r; }
+  if (schema < PERSIST_SCHEMA_MIN || schema > PERSIST_SCHEMA) { r.error = "unsupported schema version"; return r; }
   if (len > PERSIST_MAX) { r.error = "oversized persistence record"; return r; }
   const std::size_t total = H + static_cast<std::size_t>(len) + 4;
   if (n < total) { r.error = "truncated persistence payload"; return r; }
-  const std::uint32_t stored = *reinterpret_cast<const std::uint32_t*>(data + H + len);
+  std::uint32_t stored = 0; std::memcpy(&stored, data + H + len, sizeof(stored));
   const std::uint32_t calc = crc32(data, H + len);
   if (stored != calc) { r.error = "crc mismatch"; return r; }
   if (n != total) { r.error = "trailing garbage after persistence record"; return r; }
@@ -139,29 +156,48 @@ inline EnvelopeResult decode_envelope(const std::uint8_t* data, std::size_t n) {
 
 // ---- Atomic durable file write / read ------------------------------------
 inline bool persist_write(const std::string& path, const std::vector<std::uint8_t>& data, std::string& err) {
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) { err = "open tmp failed"; return false; }
-    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    f.flush();
-    if (!f) { err = "write failed"; return false; }
-  }
-  bool ok = false;
+  // Two writers of one path must not share the temporary file.
+  static std::atomic<std::uint64_t> counter{0};
 #ifdef PG_WINDOWS
-  if (MoveFileExA(tmp.c_str(), path.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = true;
+  const unsigned long pid = GetCurrentProcessId();
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const std::string tmp = path + "." + std::to_string(pid) + "-" + std::to_string(++counter) + ".tmp";
+  auto fail = [&](const char* what) {
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    err = what;
+    return false;
+  };
+  std::FILE* f = nullptr;
+#ifdef PG_WINDOWS
+  if (fopen_s(&f, tmp.c_str(), "wb") != 0) f = nullptr;
+#else
+  f = std::fopen(tmp.c_str(), "wb");
+#endif
+  if (!f) return fail("open tmp failed");
+  bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size() && std::fflush(f) == 0;
+#ifdef PG_WINDOWS
+  ok = ok && _commit(_fileno(f)) == 0;
+#else
+  ok = ok && ::fsync(fileno(f)) == 0;
+#endif
+  ok = std::fclose(f) == 0 && ok;
+  if (!ok) return fail("write failed");
+#ifdef PG_WINDOWS
+  // Someone reading the old file holds it for a moment.
+  for (int attempt = 0; !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); ++attempt) {
+    const DWORD e = GetLastError();
+    if (attempt == 200 || (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED)) return fail("atomic replace failed");
+    Sleep(10);
+  }
 #else
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
-  if (!ec) ok = true;
+  if (ec) return fail("atomic replace failed");
 #endif
-  if (!ok) {
-    std::error_code ec;
-    std::filesystem::remove(tmp, ec);
-    err = "atomic replace failed";
-  }
-  return ok;
+  return true;
 }
 
 inline bool persist_read(const std::string& path, std::vector<std::uint8_t>& data, std::string& err) {
